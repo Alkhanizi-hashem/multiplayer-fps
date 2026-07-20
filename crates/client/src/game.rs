@@ -11,6 +11,96 @@ use std::time::Instant;
 
 const INPUT_INTERVAL: f32 = 1.0 / 60.0;
 const SNAPSHOT_WARNING_SECONDS: f64 = 1.5;
+const AUTOMATION_WARMUP_FRAMES: u16 = 30;
+const AUTOMATION_DRIVE_SECONDS: f32 = 2.0;
+const AUTOMATION_WAIT_SECONDS: f32 = 15.0;
+
+#[derive(Clone, Copy, Default)]
+struct Controls {
+    forward: i8,
+    strafe: i8,
+    turn: f32,
+    fire: bool,
+}
+
+impl Controls {
+    fn live() -> Self {
+        Self {
+            forward: i8::from(is_key_down(KeyCode::W)) - i8::from(is_key_down(KeyCode::S)),
+            strafe: i8::from(is_key_down(KeyCode::D)) - i8::from(is_key_down(KeyCode::A)),
+            turn: f32::from(is_key_down(KeyCode::E)) - f32::from(is_key_down(KeyCode::Q)),
+            fire: is_key_down(KeyCode::Space) || is_mouse_button_down(MouseButton::Left),
+        }
+    }
+
+    fn automated(active: bool) -> Self {
+        Self {
+            forward: i8::from(active),
+            turn: f32::from(active) * 0.35,
+            ..Self::default()
+        }
+    }
+}
+
+struct Automation {
+    before_path: String,
+    after_path: String,
+    expected_players: usize,
+    minimum_fps: f32,
+    frame: u16,
+    waiting_seconds: f32,
+    driving_seconds: f32,
+    skip_capture_frame: bool,
+    start_pose: Option<(Position, f32)>,
+}
+
+impl Automation {
+    fn from_environment() -> Result<Option<Self>, String> {
+        let Ok(before_path) = std::env::var("MAZE_SCREENSHOT_BEFORE") else {
+            return Ok(None);
+        };
+        let after_path = std::env::var("MAZE_SCREENSHOT")
+            .map_err(|_| "MAZE_SCREENSHOT is required with MAZE_SCREENSHOT_BEFORE".to_owned())?;
+        let expected_players = environment_value("MAZE_EXPECT_PLAYERS", 1_usize)?;
+        let minimum_fps = environment_value("MAZE_MIN_FPS", 50.0_f32)?;
+        if !(1..=maze_shared::MAX_PLAYERS).contains(&expected_players) {
+            return Err(format!(
+                "MAZE_EXPECT_PLAYERS must be between 1 and {}",
+                maze_shared::MAX_PLAYERS
+            ));
+        }
+        if !minimum_fps.is_finite() || minimum_fps < 0.0 {
+            return Err("MAZE_MIN_FPS must be a non-negative number".to_owned());
+        }
+        Ok(Some(Self {
+            before_path,
+            after_path,
+            expected_players,
+            minimum_fps,
+            frame: 0,
+            waiting_seconds: 0.0,
+            driving_seconds: 0.0,
+            skip_capture_frame: false,
+            start_pose: None,
+        }))
+    }
+
+    fn ready(&self, client: &ClientState) -> bool {
+        client.local.is_some() && client.player_count >= self.expected_players
+    }
+}
+
+fn environment_value<T>(name: &str, default: T) -> Result<T, String>
+where
+    T: std::str::FromStr,
+{
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse()
+            .map_err(|_| format!("{name} has an invalid value: {value}")),
+        Err(_) => Ok(default),
+    }
+}
 
 #[derive(Clone, Copy)]
 struct PendingInput {
@@ -34,6 +124,10 @@ pub async fn run(connection: Connection, maze: Maze, level_name: String) {
     let renderer = Renderer::new(&client.maze);
     let mut fps_samples = VecDeque::with_capacity(90);
     let capture_path = std::env::var("MAZE_SCREENSHOT").ok();
+    let mut automation = Automation::from_environment().unwrap_or_else(|error| {
+        eprintln!("Automation configuration error: {error}");
+        std::process::exit(2);
+    });
     let mut rendered_frames = 0_u16;
     let mut fullscreen = false;
     set_cursor_grab(true);
@@ -53,7 +147,12 @@ pub async fn run(connection: Connection, maze: Maze, level_name: String) {
         }
 
         client.receive();
-        client.update(frame_time);
+        let controls = if let Some(automation) = &automation {
+            Controls::automated(automation.start_pose.is_some())
+        } else {
+            Controls::live()
+        };
+        client.update(frame_time, controls, automation.is_some());
         update_fps(&mut fps_samples, raw_frame_time);
 
         let local = client.local.as_ref();
@@ -74,7 +173,50 @@ pub async fn run(connection: Connection, maze: Maze, level_name: String) {
         };
         renderer.draw(&view);
         rendered_frames = rendered_frames.saturating_add(1);
-        if rendered_frames == 90 {
+        if let Some(automation) = &mut automation {
+            if automation.ready(&client) {
+                automation.frame = automation.frame.saturating_add(1);
+                if automation.frame == AUTOMATION_WARMUP_FRAMES {
+                    get_screen_data().export_png(&automation.before_path);
+                    automation.start_pose = client
+                        .local
+                        .as_ref()
+                        .map(|local| (local.position, local.angle));
+                    automation.skip_capture_frame = true;
+                    fps_samples.clear();
+                } else if automation.start_pose.is_some() {
+                    if automation.skip_capture_frame {
+                        automation.skip_capture_frame = false;
+                        fps_samples.clear();
+                    } else {
+                        automation.driving_seconds += frame_time;
+                    }
+                }
+                if automation.driving_seconds >= AUTOMATION_DRIVE_SECONDS {
+                    get_screen_data().export_png(&automation.after_path);
+                    let result = verify_automation(automation, &client, average_fps(&fps_samples));
+                    client.leave();
+                    match result {
+                        Ok(summary) => println!("Automated client check passed: {summary}"),
+                        Err(error) => {
+                            eprintln!("Automated client check failed: {error}");
+                            std::process::exit(1);
+                        }
+                    }
+                    break;
+                }
+            } else {
+                automation.waiting_seconds += frame_time;
+                if automation.waiting_seconds >= AUTOMATION_WAIT_SECONDS {
+                    eprintln!(
+                        "Automated client check failed: expected {} players, observed {}",
+                        automation.expected_players, client.player_count
+                    );
+                    client.leave();
+                    std::process::exit(1);
+                }
+            }
+        } else if rendered_frames == 90 {
             if let Some(path) = &capture_path {
                 get_screen_data().export_png(path);
                 client.leave();
@@ -238,22 +380,23 @@ impl ClientState {
         }
     }
 
-    fn update(&mut self, delta: f32) {
-        let current_mouse = Vec2::from(mouse_position());
-        if let Some(previous_mouse) = self.last_mouse_position {
-            if let Some(look_angle) = &mut self.look_angle {
-                *look_angle =
-                    normalize_angle(*look_angle + (current_mouse.x - previous_mouse.x) * 0.003);
+    fn update(&mut self, delta: f32, controls: Controls, automated: bool) {
+        if !automated {
+            let current_mouse = Vec2::from(mouse_position());
+            if let Some(previous_mouse) = self.last_mouse_position {
+                if let Some(look_angle) = &mut self.look_angle {
+                    *look_angle =
+                        normalize_angle(*look_angle + (current_mouse.x - previous_mouse.x) * 0.003);
+                }
+                if let Some(look_pitch) = &mut self.look_pitch {
+                    *look_pitch = (*look_pitch - (current_mouse.y - previous_mouse.y) * 0.003)
+                        .clamp(-1.25, 1.25);
+                }
             }
-            if let Some(look_pitch) = &mut self.look_pitch {
-                *look_pitch =
-                    (*look_pitch - (current_mouse.y - previous_mouse.y) * 0.003).clamp(-1.25, 1.25);
-            }
+            self.last_mouse_position = Some(current_mouse);
         }
-        self.last_mouse_position = Some(current_mouse);
-        let keyboard_turn = f32::from(is_key_down(KeyCode::E)) - f32::from(is_key_down(KeyCode::Q));
         if let Some(look_angle) = &mut self.look_angle {
-            *look_angle = normalize_angle(*look_angle + keyboard_turn * 2.4 * delta);
+            *look_angle = normalize_angle(*look_angle + controls.turn * 2.4 * delta);
             if let Some(local) = &mut self.local {
                 local.angle = *look_angle;
             }
@@ -265,8 +408,7 @@ impl ClientState {
         self.muzzle_flash = (self.muzzle_flash - delta).max(0.0);
         self.hit_marker = (self.hit_marker - delta).max(0.0);
         self.visual_fire_cooldown = (self.visual_fire_cooldown - delta).max(0.0);
-        let firing = is_key_down(KeyCode::Space) || is_mouse_button_down(MouseButton::Left);
-        if firing && self.visual_fire_cooldown == 0.0 {
+        if controls.fire && self.visual_fire_cooldown == 0.0 {
             self.weapon_recoil = 1.0;
             self.muzzle_flash = 0.065;
             self.visual_fire_cooldown = 0.3;
@@ -287,7 +429,7 @@ impl ClientState {
         self.input_accumulator = (self.input_accumulator + delta).min(INPUT_INTERVAL * 4.0);
         while self.input_accumulator >= INPUT_INTERVAL {
             self.input_accumulator -= INPUT_INTERVAL;
-            self.send_input();
+            self.send_input(controls);
         }
 
         self.ping_accumulator += delta;
@@ -305,12 +447,12 @@ impl ClientState {
         }
     }
 
-    fn send_input(&mut self) {
-        let forward = i8::from(is_key_down(KeyCode::W)) - i8::from(is_key_down(KeyCode::S));
-        let strafe = i8::from(is_key_down(KeyCode::D)) - i8::from(is_key_down(KeyCode::A));
+    fn send_input(&mut self, controls: Controls) {
+        let forward = controls.forward;
+        let strafe = controls.strafe;
         let angle = self.look_angle.unwrap_or(0.0);
         let pitch = self.look_pitch.unwrap_or(0.0);
-        let fire = is_key_down(KeyCode::Space) || is_mouse_button_down(MouseButton::Left);
+        let fire = controls.fire;
         let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.wrapping_add(1);
 
@@ -362,6 +504,62 @@ impl ClientState {
     }
 }
 
+fn verify_automation(
+    automation: &Automation,
+    client: &ClientState,
+    average_fps: f32,
+) -> Result<String, String> {
+    let (start_position, start_angle) = automation
+        .start_pose
+        .ok_or_else(|| "the baseline pose was not captured".to_owned())?;
+    let local = client
+        .local
+        .as_ref()
+        .ok_or_else(|| "the local player disappeared".to_owned())?;
+    let distance = local.position.distance_squared(start_position).sqrt();
+    let turn = normalize_angle(local.angle - start_angle).abs();
+    validate_automation(
+        distance,
+        turn,
+        average_fps,
+        automation.minimum_fps,
+        client.player_count,
+        automation.expected_players,
+    )
+}
+
+fn validate_automation(
+    distance: f32,
+    turn: f32,
+    average_fps: f32,
+    minimum_fps: f32,
+    player_count: usize,
+    expected_players: usize,
+) -> Result<String, String> {
+    if distance < 0.25 {
+        return Err(format!("player moved only {distance:.2} world units"));
+    }
+    if turn < 0.25 {
+        return Err(format!("camera turned only {turn:.2} radians"));
+    }
+    if player_count < expected_players {
+        return Err(format!(
+            "expected {} players, observed {}",
+            expected_players, player_count
+        ));
+    }
+    if average_fps < minimum_fps {
+        return Err(format!(
+            "average FPS {average_fps:.1} was below {:.1}",
+            minimum_fps
+        ));
+    }
+    Ok(format!(
+        "moved {distance:.2} units, turned {turn:.2} rad, {average_fps:.1} FPS, {}/{} players",
+        player_count, expected_players
+    ))
+}
+
 fn sequence_after(sequence: u32, acknowledged: u32) -> bool {
     sequence != acknowledged && sequence.wrapping_sub(acknowledged) < (1_u32 << 31)
 }
@@ -384,7 +582,7 @@ fn average_fps(samples: &VecDeque<f32>) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::sequence_after;
+    use super::{sequence_after, validate_automation};
 
     #[test]
     fn sequence_order_handles_duplicates_stale_values_and_wraparound() {
@@ -392,5 +590,14 @@ mod tests {
         assert!(!sequence_after(10, 10));
         assert!(!sequence_after(9, 10));
         assert!(sequence_after(0, u32::MAX));
+    }
+
+    #[test]
+    fn automated_check_enforces_every_threshold() {
+        assert!(validate_automation(1.0, 0.5, 60.0, 50.0, 2, 2).is_ok());
+        assert!(validate_automation(0.1, 0.5, 60.0, 50.0, 2, 2).is_err());
+        assert!(validate_automation(1.0, 0.1, 60.0, 50.0, 2, 2).is_err());
+        assert!(validate_automation(1.0, 0.5, 40.0, 50.0, 2, 2).is_err());
+        assert!(validate_automation(1.0, 0.5, 60.0, 50.0, 1, 2).is_err());
     }
 }

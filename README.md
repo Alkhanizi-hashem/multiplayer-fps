@@ -99,6 +99,29 @@ cargo run --release -p maze-server --example load-test -- \
 
 Use a shorter run while developing by passing `--seconds 10`.
 
+## Automated Graphical Check
+
+The client can verify movement, camera updates, and frame rate without synthetic
+desktop input. Start a release server, then run:
+
+```console
+MAZE_SCREENSHOT_BEFORE=/tmp/maze-before.png \
+MAZE_SCREENSHOT=/tmp/maze-after.png \
+MAZE_MIN_FPS=50 \
+cargo run --release
+```
+
+After joining, the client captures a baseline, drives forward while turning for two seconds,
+and exits successfully only if it moved at least 0.25 world units, turned the
+camera at least 0.25 radians, and maintained the requested average FPS. The two
+PNGs provide direct evidence that both the first-person camera and minimap
+updated.
+
+To check multiple graphical clients, launch two copies with
+`MAZE_EXPECT_PLAYERS=2` and unique screenshot paths. Their timed checks begin
+only after both players appear in a server snapshot. Normal clients ignore
+these environment variables unless `MAZE_SCREENSHOT_BEFORE` is set.
+
 ## Quality Checks
 
 ```console
