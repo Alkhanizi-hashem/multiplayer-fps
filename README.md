@@ -1,40 +1,101 @@
 # Maze Wars Multiplayer FPS
 
-A server-authoritative multiplayer maze game written in Rust. The client uses a
-retro black-and-green wireframe style inspired by the original Maze Wars, while
-UDP carries gameplay between independently running clients and the central
-server.
+## Overview
 
-## Requirements
+Maze Wars is a server-authoritative multiplayer first-person maze game written
+in Rust. A headless UDP server simulates movement and combat, while a Macroquad
+client renders a 3D maze, remote players, a weapon view model, HUD, minimap, and
+scoreboard.
 
-- Rust stable toolchain
-- A desktop environment with OpenGL support for the graphical client
-- UDP port `34254` allowed through the host firewall for remote play
+## Implemented Features
+
+- A 60 Hz authoritative server simulation with snapshots every three ticks
+  (20 snapshots per second).
+- Up to 24 simultaneous players, with source-address-bound session tokens and a
+  five-second inactive-player timeout.
+- Versioned, Postcard-encoded UDP packets capped at 1,200 bytes.
+- Validated usernames containing 1-16 ASCII letters, digits, `-`, or `_`.
+- Three deterministic connected mazes: `37x37`, `53x53`, and `69x69`.
+- Server-owned collision, position, input acknowledgement, score, death, and
+  respawn state.
+- Hitscan combat with a 300 ms fire cooldown, 12-unit range, 3D player hitboxes,
+  wall occlusion, and a two-second respawn delay.
+- Client-side movement prediction and reconciliation for the local player.
+- Position and angle interpolation for remote players.
+- Mouse look, keyboard movement and turning, firing, fullscreen mode, hitbox
+  visualization, hit markers, connection warnings, and a live FPS display.
+- A full-maze minimap and score-sorted scoreboard.
+- Headless load-test clients and an environment-driven graphical movement/FPS
+  check.
+
+## Architecture
+
+This repository is a Cargo workspace with three crates:
+
+- `maze-shared` defines deterministic maze generation, collision and movement
+  rules, protocol types, serialization, packet limits, and level metadata.
+- `maze-server` runs the UDP event/simulation loop, authenticates sessions,
+  applies inputs, resolves shots, and emits snapshots.
+- `maze-client` prompts for connection details, manages UDP networking and
+  prediction, and renders the game with Macroquad.
+
+The client sends input sequence numbers. Each per-client snapshot acknowledges
+the latest accepted input, allowing the client to discard acknowledged inputs
+and replay only pending ones over the authoritative position.
+
+## Prerequisites
+
+- A current stable Rust toolchain with Cargo.
+- A graphical desktop supported by Macroquad for `maze-client`.
+- UDP connectivity between clients and the server. Remote clients require the
+  selected UDP port, `34254` by default, to be allowed by the host firewall.
+
+The server and headless load test do not require a graphical environment.
+
+## Build
+
+Build all workspace crates in release mode:
+
+```sh
+cargo build --workspace --release
+```
+
+The principal executables are `target/release/maze-server` and
+`target/release/maze-client`.
 
 ## Run
 
-Start a server listening on all network interfaces:
+Start a server on all IPv4 interfaces:
 
-```console
+```sh
 cargo run --release -p maze-server -- --bind 0.0.0.0:34254 --level 1
 ```
 
-`--level` accepts `1`, `2`, or `3`. Each larger level has more dead ends and a
-larger world. Clients must reconnect after changing the server level.
+Server options:
 
-Start the client from another terminal:
+| Option | Default | Valid values |
+| --- | --- | --- |
+| `--bind <address>` | `0.0.0.0:34254` | Any parseable socket address |
+| `--level <id>` | `1` | `1`, `2`, or `3` |
 
-```console
-cargo run --release
-Server address (IP:port): 127.0.0.1:34254
+Start a graphical client in another terminal:
+
+```sh
+cargo run --release -p maze-client
+```
+
+The client asks for an explicit socket address and username before opening its
+window:
+
+```text
+Server address (IP:port, local: 127.0.0.1:34254): 127.0.0.1:34254
 Username: player1
 Joining 127.0.0.1:34254...
 ```
 
-For another machine on the same Wi-Fi, replace `127.0.0.1` with the LAN address
-printed by the server. The server deliberately binds `0.0.0.0`, not only
-localhost. If clients cannot connect, allow UDP port `34254` through the server
-machine's firewall.
+For LAN play, use the server machine's LAN address instead of `127.0.0.1`. The
+server prints a detected LAN endpoint when possible. Each client must use a
+different username.
 
 ## Controls
 
@@ -43,88 +104,46 @@ machine's firewall.
 | `W` / `S` | Move forward / backward |
 | `A` / `D` | Strafe left / right |
 | Mouse or touchpad | Look horizontally and vertically |
-| `Q` / `E` | Turn fallback |
-| `Space`, left mouse | Fire |
-| `H` | Hold to show player hitboxes |
-| `Tab` | Hold scoreboard |
+| `Q` / `E` | Turn left / right |
+| `Space` or left mouse button | Fire |
+| `H` | Hold to display remote-player hitboxes |
+| `Tab` | Hold to display the scoreboard |
 | `F11` | Toggle fullscreen |
-| `Escape` | Leave and quit |
+| `Escape` | Send a leave packet and quit |
 
-Hits are calculated by the server. Walls block shots, a successful hit adds to
-the shooter's score, and the defeated player respawns after two seconds.
+## Load Test
 
-On GNOME, touchpad motion may be intentionally disabled while a keyboard key is
-held. If mouse-look works but touchpad-look stops while pressing `W/A/S/D`, use:
+With a server already running, connect 12 headless clients for 180 seconds:
 
-```console
-gsettings set org.gnome.desktop.peripherals.touchpad disable-while-typing false
-```
-
-Restore the desktop default with the same command ending in `true`.
-
-## Two-Player Combat Test
-
-Start one server, then launch the client command in two separate terminals and
-join with different usernames:
-
-```console
-cargo run --release -p maze-server
-cargo run --release
-```
-
-Both clients can use `127.0.0.1:34254` on the same machine. Hold `H` to display
-the exact server hitbox around the other player. A successful shot shows a red
-hit marker, increments the shooter's kills, eliminates the target, and the
-target respawns after two seconds. Shots above, below, or blocked by walls miss.
-
-## Architecture
-
-- `maze-shared`: versioned packet types, deterministic levels, collision, and movement rules
-- `maze-server`: headless 60 Hz authoritative simulation and 20 Hz snapshots
-- `maze-client`: Macroquad renderer, input, prediction, reconciliation, and interpolation
-
-The server accepts 24 simultaneous players. Sessions are tied to their source
-address; positions, collisions, hits, cooldowns, scores, and respawns are never
-trusted to clients. Packets are bounded to 1,200 bytes to avoid fragmentation.
-
-## Multiplayer Load Test
-
-With a server already running, connect 12 headless clients for the three-minute
-audit soak test:
-
-```console
+```sh
 cargo run --release -p maze-server --example load-test -- \
   --server 127.0.0.1:34254 --clients 12 --seconds 180
 ```
 
-Use a shorter run while developing by passing `--seconds 10`.
+The tool sends movement and fire inputs and fails if any joined client receives
+no snapshots. `--server`, `--clients`, and `--seconds` are configurable.
 
 ## Automated Graphical Check
 
-The client can verify movement, camera updates, and frame rate without synthetic
-desktop input. Start a release server, then run:
+With a server running, launch the client with:
 
-```console
+```sh
 MAZE_SCREENSHOT_BEFORE=/tmp/maze-before.png \
 MAZE_SCREENSHOT=/tmp/maze-after.png \
 MAZE_MIN_FPS=50 \
-cargo run --release
+cargo run --release -p maze-client
 ```
 
-After joining, the client captures a baseline, drives forward while turning for two seconds,
-and exits successfully only if it moved at least 0.25 world units, turned the
-camera at least 0.25 radians, and maintained the requested average FPS. The two
-PNGs provide direct evidence that both the first-person camera and minimap
-updated.
-
-To check multiple graphical clients, launch two copies with
-`MAZE_EXPECT_PLAYERS=2` and unique screenshot paths. Their timed checks begin
-only after both players appear in a server snapshot. Normal clients ignore
-these environment variables unless `MAZE_SCREENSHOT_BEFORE` is set.
+After joining, the client captures a baseline, moves forward while turning for
+two seconds, captures the final frame, and verifies at least `0.25` world units
+of movement, `0.25` radians of rotation, and the requested average frame rate.
+Set `MAZE_EXPECT_PLAYERS=2` when coordinating two graphical clients; each client
+must use unique screenshot paths. Automation is enabled only when
+`MAZE_SCREENSHOT_BEFORE` is present, and `MAZE_SCREENSHOT` is then required.
 
 ## Quality Checks
 
-```console
+```sh
 cargo fmt --all -- --check
 cargo check --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
@@ -132,18 +151,18 @@ cargo test --workspace
 cargo build --workspace --release
 ```
 
-## Audit Checklist
+## Project Structure
 
-- The server and client build without warnings using the commands above.
-- The client asks for the server address and username before opening its window.
-- The HUD displays a render-frame rolling FPS average.
-- The minimap displays the whole level, the local direction, and active opponents.
-- First-person camera and minimap positions react immediately to movement.
-- The three levels increase from 37x37 to 53x53 to 69x69 and are tested to have
-  strictly increasing dead-end counts.
-- The server listens on arbitrary interfaces and supports more than 10 clients.
-- The supplied load tool verifies that every connected client receives snapshots.
-
-For the FPS audit, use a release build. FPS depends on graphics hardware and the
-desktop compositor, but static maze geometry is cached and networking never
-blocks the render loop.
+```text
+.
+|-- Cargo.toml
+|-- Cargo.lock
+`-- crates/
+    |-- shared/
+    |   `-- src/        # maze, movement, and wire protocol
+    |-- server/
+    |   |-- src/        # authoritative server and CLI
+    |   `-- examples/   # load-test client
+    `-- client/
+        `-- src/        # networking, prediction, game loop, and rendering
+```
